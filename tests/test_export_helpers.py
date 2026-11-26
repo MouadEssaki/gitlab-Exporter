@@ -5,7 +5,9 @@ from gitlab_activity_exporter.export import (
     _from_merge_request,
     _from_note,
     _is_authored_commit,
+    _is_merge_commit,
     _match_project,
+    is_merge_activity,
 )
 
 
@@ -125,3 +127,22 @@ def test_event_noise_and_authored_commit() -> None:
         email_keys={"ada@ex.com"},
         name_keys={"ada"},
     )
+
+
+def test_merge_commit_detection() -> None:
+    assert _is_merge_commit({"title": "Merge branch 'feature' into 'develop'"})
+    assert _is_merge_commit({"title": "Fix bug", "parent_ids": ["a", "b"]})
+    assert not _is_merge_commit({"title": "Improve form date inputs", "parent_ids": ["a"]})
+
+    item = _from_commit(
+        {
+            "id": "abc",
+            "title": "Merge branch 'x' into 'develop'",
+            "authored_date": "2026-09-11T18:56:53Z",
+            "author_email": "ada@ex.com",
+            "author_name": "Ada",
+        },
+        project_path="g/r",
+        project_id=1,
+    )
+    assert is_merge_activity(item)

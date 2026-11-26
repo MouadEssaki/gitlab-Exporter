@@ -402,6 +402,27 @@ def _is_authored_commit(
     return False
 
 
+def _is_merge_commit(commit: dict[str, Any]) -> bool:
+    """GitLab UI merges usually create 'Merge branch …' commits."""
+    title = (commit.get("title") or commit.get("message") or "").strip()
+    if title.startswith("Merge branch "):
+        return True
+    if title.startswith("Merge remote-tracking branch "):
+        return True
+    # Second parent indicates a merge commit.
+    parents = commit.get("parent_ids") or []
+    return isinstance(parents, list) and len(parents) > 1
+
+
+def is_merge_activity(item: ActivityItem) -> bool:
+    """True for merge commits already stored in an export."""
+    title = (item.title or "").strip()
+    if title.startswith("Merge branch ") or title.startswith("Merge remote-tracking branch "):
+        return True
+    parents = (item.metadata or {}).get("parent_ids") or []
+    return isinstance(parents, list) and len(parents) > 1
+
+
 def collect_activity(
     client: GitLabClient,
     *,
@@ -415,6 +436,8 @@ def collect_activity(
     include_event_noise: bool = False,
     include_merge_requests: bool = True,
     include_issues: bool = True,
+    include_merge_commits: bool = False,
+    extra_emails: list[str] | None = None,
     max_projects: int | None = None,
     max_pages: int | None = None,
     progress: ProgressCallback | None = None,
@@ -427,6 +450,10 @@ def collect_activity(
     user_id = int(user["id"])
     emails = client.user_emails()
     email_keys, name_keys = _identity_sets(user, emails)
+    for extra in extra_emails or []:
+        cleaned = extra.lower().strip()
+        if cleaned:
+            email_keys.add(cleaned)
     log(
         f"Author match: {len(email_keys)} email(s), "
         f"name={user.get('name')!r}"
@@ -518,6 +545,8 @@ def collect_activity(
             break
 
     skipped_commits = 0
+    skipped_merge_commits = 0
+    rejected_author_samples: list[str] = []
     if include_commits:
         # Search by email when possible — GitLab author= is a loose substring match,
         # so we always re-check authorship strictly afterwards.
@@ -548,22 +577,33 @@ def collect_activity(
                     dedupe_key = f"{project_id}:{sha}"
                     if sha and dedupe_key in seen_sha:
                         continue
+                    if not include_merge_commits and _is_merge_commit(commit):
+                        skipped_merge_commits += 1
+                        if sha:
+                            seen_sha.add(dedupe_key)
+                        continue
                     if not _is_authored_commit(
                         commit,
                         email_keys=email_keys,
                         name_keys=name_keys,
                     ):
                         skipped_commits += 1
+                        if len(rejected_author_samples) < 8:
+                            rejected_author_samples.append(
+                                f"{commit.get('author_email')!r} / "
+                                f"{commit.get('author_name')!r} · "
+                                f"{(commit.get('title') or '')[:60]}"
+                            )
                         continue
                     if sha:
                         seen_sha.add(dedupe_key)
-                    add(
-                        _from_commit(
-                            commit,
-                            project_path=path,
-                            project_id=project_id,
-                        )
+                    item = _from_commit(
+                        commit,
+                        project_path=path,
+                        project_id=project_id,
                     )
+                    item.metadata["parent_ids"] = commit.get("parent_ids") or []
+                    add(item)
 
     if include_comments:
         for idx, mr in enumerate(authored_mrs, start=1):
@@ -652,7 +692,10 @@ def collect_activity(
             "max_projects": max_projects,
             "projects_scanned": [p.get("path_with_namespace") for p in projects],
             "author_emails_used": sorted(email_keys),
+            "include_merge_commits": include_merge_commits,
             "commits_rejected_not_author": skipped_commits,
+            "commits_rejected_merge": skipped_merge_commits,
+            "rejected_author_samples": rejected_author_samples,
             "by_source": source_summary,
         },
         summary=summary,

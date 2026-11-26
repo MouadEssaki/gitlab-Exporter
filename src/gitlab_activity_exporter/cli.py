@@ -233,6 +233,19 @@ def export_cmd(
         "--no-issues",
         help="Skip authored issues.",
     ),
+    include_merge_commits: bool = typer.Option(
+        False,
+        "--include-merge-commits",
+        help="Keep GitLab 'Merge branch … into …' commits (excluded by default).",
+    ),
+    author_email: Optional[list[str]] = typer.Option(
+        None,
+        "--author-email",
+        help=(
+            "Extra commit author email to match (repeatable). "
+            "Use if your commits used a work email not listed on your GitLab account."
+        ),
+    ),
     max_projects: Optional[int] = typer.Option(
         None,
         "--max-projects",
@@ -262,6 +275,8 @@ def export_cmd(
                 include_event_noise=include_event_noise,
                 include_merge_requests=not no_mrs,
                 include_issues=not no_issues,
+                include_merge_commits=include_merge_commits,
+                extra_emails=author_email,
                 max_projects=max_projects,
                 max_pages=max_pages,
                 progress=lambda msg: console.print(f"[dim]{msg}[/dim]"),
@@ -280,6 +295,23 @@ def export_cmd(
     for key, value in sorted(manifest.summary.items()):
         table.add_row(key, str(value))
     console.print(table)
+
+    rejected_merges = (manifest.filters or {}).get("commits_rejected_merge")
+    rejected_author = (manifest.filters or {}).get("commits_rejected_not_author")
+    if rejected_merges or rejected_author:
+        console.print(
+            f"[dim]Skipped {rejected_merges or 0} merge commits, "
+            f"{rejected_author or 0} commits not matching your author email/name.[/dim]"
+        )
+    samples = (manifest.filters or {}).get("rejected_author_samples") or []
+    if samples:
+        console.print(
+            "[yellow]Sample commits skipped (email/name mismatch). "
+            "If these are yours, re-run with --author-email that address:[/yellow]"
+        )
+        for sample in samples:
+            console.print(f"  [dim]- {sample}[/dim]")
+
     console.print(
         f"[green]Wrote {manifest.summary.get('total', 0)} activities to[/green] {output}"
     )
@@ -446,9 +478,16 @@ def filter_cmd(
         "--drop-sources",
         help="Comma-separated metadata.source values to drop (default: event).",
     ),
+    drop_merge_commits: bool = typer.Option(
+        True,
+        "--drop-merge-commits/--keep-merge-commits",
+        help="Drop 'Merge branch …' commits (default: drop).",
+    ),
 ) -> None:
     """Clean an existing export: keep authored types, drop event-feed noise."""
     from collections import Counter
+
+    from gitlab_activity_exporter.export import is_merge_activity
 
     export = load_export(input_file)
     keep_types = set(_split_csv(types) or [])
@@ -460,6 +499,8 @@ def filter_cmd(
             continue
         source = str((item.metadata or {}).get("source") or "")
         if source and source in drop:
+            continue
+        if drop_merge_commits and item.type == "commit" and is_merge_activity(item):
             continue
         kept.append(item)
 
