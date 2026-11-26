@@ -65,7 +65,7 @@ uv run gae whoami
 
 ### 2. Export activity from all your repos
 
-By default this exports **only work you authored**: your commits (matched by email/name), merge requests you opened, issues you opened, and your comments on those. The noisy events feed (joined project, approved/merged others’ MRs, etc.) is **off** unless you pass `--events`.
+By default this exports **only work you authored**: your commits (matched by email/name), merge requests you opened, issues you opened, and your comments on those. GitLab “Merge branch …” commits and the noisy events feed are **off** unless you opt in.
 
 ```bash
 uv run gae export -o gitlab-activity.json
