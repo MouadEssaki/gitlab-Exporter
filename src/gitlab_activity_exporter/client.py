@@ -95,6 +95,16 @@ class GitLabClient:
     def current_user(self) -> dict[str, Any]:
         return self.get("/user")
 
+    def user_emails(self) -> list[dict[str, Any]]:
+        """All emails on the authenticated account (needs read_user)."""
+        try:
+            data = self.get("/user/emails")
+        except GitLabAPIError as exc:
+            if exc.status_code in {403, 404}:
+                return []
+            raise
+        return data if isinstance(data, list) else []
+
     def user_events(
         self,
         user_id: int,

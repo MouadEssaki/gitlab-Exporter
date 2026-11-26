@@ -204,10 +204,24 @@ def export_cmd(
         "--no-comments",
         help="Skip fetching your comments on authored MRs/issues.",
     ),
+    events: bool = typer.Option(
+        False,
+        "--events",
+        help=(
+            "Also include the GitLab events feed (joins, approvals, pushes, etc.). "
+            "Off by default — authored MRs/commits/comments are enough for most exports."
+        ),
+    ),
+    include_event_noise: bool = typer.Option(
+        False,
+        "--include-event-noise",
+        help="When using --events, also keep joins/approvals/project actions.",
+    ),
     no_events: bool = typer.Option(
         False,
         "--no-events",
-        help="Skip the user events feed.",
+        help="Deprecated (events are off by default). Kept for compatibility.",
+        hidden=True,
     ),
     no_mrs: bool = typer.Option(
         False,
@@ -244,7 +258,8 @@ def export_cmd(
                 exclude_projects=_split_csv(exclude_projects),
                 include_commits=not no_commits,
                 include_comments=not no_comments,
-                include_events=not no_events,
+                include_events=bool(events) and not no_events,
+                include_event_noise=include_event_noise,
                 include_merge_requests=not no_mrs,
                 include_issues=not no_issues,
                 max_projects=max_projects,
@@ -365,6 +380,8 @@ def inspect_cmd(
     limit: int = typer.Option(10, "--limit", help="How many sample rows to show."),
 ) -> None:
     """Show a quick summary of an export file."""
+    from collections import Counter
+
     export = load_export(input_file)
     console.print(
         f"[bold]{export.user.get('username')}[/bold] @ {export.gitlab_host} · "
@@ -377,19 +394,88 @@ def inspect_cmd(
         table.add_row(key, str(value))
     console.print(table)
 
+    by_source = Counter(
+        str((item.metadata or {}).get("source") or "unknown")
+        for item in export.activities
+    )
+    source_table = Table(title="By source")
+    source_table.add_column("Source")
+    source_table.add_column("Count", justify="right")
+    for key, value in sorted(by_source.items()):
+        source_table.add_row(key, str(value))
+    console.print(source_table)
+
     sample = Table(title=f"First {limit} activities")
     sample.add_column("When")
     sample.add_column("Type")
+    sample.add_column("Source")
     sample.add_column("Project")
     sample.add_column("Title")
     for item in export.activities[:limit]:
         sample.add_row(
             item.timestamp,
             item.type,
+            str((item.metadata or {}).get("source") or ""),
             item.project_path or "",
             item.title[:80],
         )
     console.print(sample)
+
+
+@app.command("filter")
+def filter_cmd(
+    input_file: Path = typer.Argument(
+        ...,
+        exists=True,
+        readable=True,
+        help="Existing export JSON.",
+    ),
+    output: Path = typer.Option(
+        Path("gitlab-activity.filtered.json"),
+        "--output",
+        "-o",
+        help="Where to write the filtered export.",
+    ),
+    types: Optional[str] = typer.Option(
+        "commit,merge_request,merge_request_comment,issue,issue_comment",
+        "--types",
+        help="Comma-separated activity types to keep.",
+    ),
+    drop_sources: Optional[str] = typer.Option(
+        "event",
+        "--drop-sources",
+        help="Comma-separated metadata.source values to drop (default: event).",
+    ),
+) -> None:
+    """Clean an existing export: keep authored types, drop event-feed noise."""
+    from collections import Counter
+
+    export = load_export(input_file)
+    keep_types = set(_split_csv(types) or [])
+    drop = set(_split_csv(drop_sources) or [])
+
+    kept = []
+    for item in export.activities:
+        if keep_types and item.type not in keep_types:
+            continue
+        source = str((item.metadata or {}).get("source") or "")
+        if source and source in drop:
+            continue
+        kept.append(item)
+
+    export.activities = kept
+    export.summary = dict(Counter(a.type for a in kept))
+    export.summary["total"] = len(kept)
+    export.filters = {
+        **(export.filters or {}),
+        "filtered_types": sorted(keep_types),
+        "dropped_sources": sorted(drop),
+    }
+    write_export(export, output)
+    console.print(
+        f"[green]Kept {len(kept)} activities[/green] → {output} "
+        f"(from {input_file})"
+    )
 
 
 @app.command("sample")

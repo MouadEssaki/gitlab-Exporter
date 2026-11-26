@@ -13,6 +13,19 @@ from gitlab_activity_exporter.models import ActivityItem, ActivityType, ExportMa
 
 ProgressCallback = Callable[[str], None]
 
+# Event actions that are "you clicked something" but not authored work.
+_NOISE_EVENT_ACTIONS = {
+    "joined",
+    "left",
+    "created",
+    "destroyed",
+    "removed",
+    "imported",
+    "accepted",  # merging someone else's MR
+    "approved",
+    "unapproved",
+}
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -114,6 +127,19 @@ def _map_event_type(action_name: str, target_type: str | None) -> ActivityType:
     return "other"
 
 
+def _event_is_noise(event: dict[str, Any]) -> bool:
+    action = (event.get("action_name") or "").lower().strip()
+    target = (event.get("target_type") or "").lower()
+    if action in _NOISE_EVENT_ACTIONS:
+        return True
+    if target == "project":
+        return True
+    kind = _map_event_type(action, target)
+    if kind in {"project", "other", "wiki", "snippet", "milestone"}:
+        return True
+    return False
+
+
 def _from_event(event: dict[str, Any]) -> list[ActivityItem]:
     action = event.get("action_name") or "activity"
     target_type = event.get("target_type")
@@ -133,27 +159,40 @@ def _from_event(event: dict[str, Any]) -> list[ActivityItem]:
     items: list[ActivityItem] = []
     push = event.get("push_data") or {}
     if push and (action or "").lower().startswith("pushed"):
-        commit_from = push.get("commit_from")
+        # Pushes are noisy (can include others' commits). Prefer repository
+        # commit scan for authorship; keep push events only as metadata-ish
+        # "commit" entries keyed by tip SHA so they dedupe with real commits.
         commit_to = push.get("commit_to")
         ref = push.get("ref")
         title = push.get("commit_title") or target_title or f"push to {ref}"
-        body_parts = [
-            f"ref: {ref}" if ref else None,
-            f"from: {commit_from}" if commit_from else None,
-            f"to: {commit_to}" if commit_to else None,
-            f"commits: {push.get('commit_count')}" if push.get("commit_count") else None,
-        ]
         kind: ActivityType = "commit"
+        item_id = (
+            _stable_id("commit", project_id, commit_to)
+            if project_id and commit_to
+            else _stable_id("event", event.get("id"), commit_to or title)
+        )
         items.append(
             ActivityItem(
-                id=_stable_id("event", event.get("id"), commit_to or title),
+                id=item_id,
                 timestamp=created,
                 type=kind,
                 action=action,
                 project_path=project,
                 project_id=project_id,
                 title=title,
-                body=_clip("\n".join(p for p in body_parts if p)),
+                body=_clip(
+                    "\n".join(
+                        p
+                        for p in [
+                            f"ref: {ref}" if ref else None,
+                            f"to: {commit_to}" if commit_to else None,
+                            f"commits: {push.get('commit_count')}"
+                            if push.get("commit_count")
+                            else None,
+                        ]
+                        if p
+                    )
+                ),
                 url=f"/{project}/-/commit/{commit_to}" if project and commit_to else url,
                 commit_message=_commit_message("commit", action, project, title),
                 metadata={
@@ -167,9 +206,18 @@ def _from_event(event: dict[str, Any]) -> list[ActivityItem]:
 
     kind = _map_event_type(action, target_type)
     title = target_title or f"{action} {target_type or 'activity'}"
+    # Semantic IDs so events dedupe against authored MR/issue records.
+    t = (target_type or "").lower()
+    if project_id and target_iid and t in {"mergerequest", "merge_request"}:
+        item_id = _stable_id("mr", project_id, target_iid)
+    elif project_id and target_iid and t == "issue":
+        item_id = _stable_id("issue", project_id, target_iid)
+    else:
+        item_id = _stable_id("event", event.get("id"))
+
     items.append(
         ActivityItem(
-            id=_stable_id("event", event.get("id")),
+            id=item_id,
             timestamp=created,
             type=kind,
             action=action,
@@ -197,7 +245,7 @@ def _from_merge_request(mr: dict[str, Any]) -> ActivityItem:
     created = mr.get("created_at") or _now_iso()
     action = f"opened ({mr.get('state', 'unknown')})"
     return ActivityItem(
-        id=_stable_id("mr", project_id, mr.get("iid"), mr.get("id")),
+        id=_stable_id("mr", project_id, mr.get("iid")),
         timestamp=created,
         type="merge_request",
         action=action,
@@ -223,7 +271,7 @@ def _from_issue(issue: dict[str, Any]) -> ActivityItem:
     title = issue.get("title") or f"Issue #{issue.get('iid')}"
     created = issue.get("created_at") or _now_iso()
     return ActivityItem(
-        id=_stable_id("issue", project_id, issue.get("iid"), issue.get("id")),
+        id=_stable_id("issue", project_id, issue.get("iid")),
         timestamp=created,
         type="issue",
         action=f"opened ({issue.get('state', 'unknown')})",
@@ -287,7 +335,7 @@ def _from_note(
     created = note.get("created_at") or _now_iso()
     title = f"Comment on {parent_title}"
     return ActivityItem(
-        id=_stable_id("note", project_id, note.get("id")),
+        id=_stable_id("note", note.get("id")),
         timestamp=created,
         type=kind,
         action="commented",
@@ -321,6 +369,39 @@ def _match_project(
     return any(path == i or path.startswith(i.rstrip("/") + "/") for i in include)
 
 
+def _identity_sets(user: dict[str, Any], emails: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
+    email_keys = {
+        (user.get("email") or "").lower(),
+        (user.get("public_email") or "").lower(),
+        (user.get("commit_email") or "").lower(),
+    }
+    for row in emails:
+        email_keys.add((row.get("email") or "").lower())
+    email_keys.discard("")
+
+    name_keys = {
+        (user.get("name") or "").lower().strip(),
+    }
+    name_keys.discard("")
+    return email_keys, name_keys
+
+
+def _is_authored_commit(
+    commit: dict[str, Any],
+    *,
+    email_keys: set[str],
+    name_keys: set[str],
+) -> bool:
+    """Strict: commit author email or exact author name must match the user."""
+    email = (commit.get("author_email") or "").lower().strip()
+    name = (commit.get("author_name") or "").lower().strip()
+    if email and email in email_keys:
+        return True
+    if name and name in name_keys:
+        return True
+    return False
+
+
 def collect_activity(
     client: GitLabClient,
     *,
@@ -330,7 +411,8 @@ def collect_activity(
     exclude_projects: list[str] | None = None,
     include_commits: bool = True,
     include_comments: bool = True,
-    include_events: bool = True,
+    include_events: bool = False,
+    include_event_noise: bool = False,
     include_merge_requests: bool = True,
     include_issues: bool = True,
     max_projects: int | None = None,
@@ -343,14 +425,12 @@ def collect_activity(
 
     user = client.current_user()
     user_id = int(user["id"])
-    author_keys = {
-        (user.get("email") or "").lower(),
-        (user.get("public_email") or "").lower(),
-        (user.get("commit_email") or "").lower(),
-        (user.get("username") or "").lower(),
-        (user.get("name") or "").lower(),
-    }
-    author_keys.discard("")
+    emails = client.user_emails()
+    email_keys, name_keys = _identity_sets(user, emails)
+    log(
+        f"Author match: {len(email_keys)} email(s), "
+        f"name={user.get('name')!r}"
+    )
 
     after_dt = _parse_dt(after)
     before_dt = _parse_dt(before)
@@ -358,6 +438,18 @@ def collect_activity(
     exclude_set = set(exclude_projects) if exclude_projects else None
 
     by_id: dict[str, ActivityItem] = {}
+
+    def _source_rank(item: ActivityItem) -> int:
+        # Prefer concrete API records over event-feed stubs.
+        source = (item.metadata or {}).get("source")
+        order = {
+            "commit": 40,
+            "merge_request": 40,
+            "issue": 40,
+            "note": 30,
+            "event": 10,
+        }
+        return order.get(str(source), 0) + len(item.body or "") + len(item.url or "")
 
     def add(item: ActivityItem | None) -> None:
         if item is None:
@@ -370,14 +462,8 @@ def collect_activity(
             exclude=exclude_set,
         ):
             return
-        # Prefer richer records (same id keeps first; MR/commit sources are denser).
         existing = by_id.get(item.id)
-        if existing is None:
-            by_id[item.id] = item
-            return
-        existing_score = len(existing.body or "") + len(existing.url or "")
-        new_score = len(item.body or "") + len(item.url or "")
-        if new_score > existing_score:
+        if existing is None or _source_rank(item) > _source_rank(existing):
             by_id[item.id] = item
 
     if include_events:
@@ -388,8 +474,9 @@ def collect_activity(
             before=before,
             max_pages=max_pages,
         ):
+            if not include_event_noise and _event_is_noise(event):
+                continue
             for item in _from_event(event):
-                # Events often have relative URLs; absolutize when possible.
                 if item.url and item.url.startswith("/"):
                     item.url = f"{client.host}{item.url}"
                 add(item)
@@ -430,37 +517,55 @@ def collect_activity(
         if max_projects is not None and len(projects) >= max_projects:
             break
 
+    skipped_commits = 0
     if include_commits:
+        # Search by email when possible — GitLab author= is a loose substring match,
+        # so we always re-check authorship strictly afterwards.
+        author_filters: list[str | None] = []
+        if email_keys:
+            author_filters.extend(sorted(email_keys))
+        elif user.get("name"):
+            author_filters.append(str(user["name"]))
+        elif user.get("username"):
+            author_filters.append(str(user["username"]))
+        else:
+            author_filters.append(None)
+
+        seen_sha: set[str] = set()
         for idx, project in enumerate(projects, start=1):
             path = project["path_with_namespace"]
             project_id = int(project["id"])
             log(f"Fetching commits [{idx}/{len(projects)}]: {path}")
-            # Prefer username filter; GitLab matches author name/email loosely.
-            author_filter = user.get("username") or user.get("name")
-            for commit in client.project_commits(
-                project_id,
-                author=author_filter,
-                since=after,
-                until=before,
-                max_pages=max_pages,
-            ):
-                email = (commit.get("author_email") or "").lower()
-                name = (commit.get("author_name") or "").lower()
-                if author_keys and email not in author_keys and name not in author_keys:
-                    # Still keep if username filter already constrained well enough,
-                    # but drop obvious mismatches when we have identity keys.
-                    if email and name:
+            for author_filter in author_filters:
+                for commit in client.project_commits(
+                    project_id,
+                    author=author_filter,
+                    since=after,
+                    until=before,
+                    max_pages=max_pages,
+                ):
+                    sha = str(commit.get("id") or commit.get("short_id") or "")
+                    dedupe_key = f"{project_id}:{sha}"
+                    if sha and dedupe_key in seen_sha:
                         continue
-                add(
-                    _from_commit(
+                    if not _is_authored_commit(
                         commit,
-                        project_path=path,
-                        project_id=project_id,
+                        email_keys=email_keys,
+                        name_keys=name_keys,
+                    ):
+                        skipped_commits += 1
+                        continue
+                    if sha:
+                        seen_sha.add(dedupe_key)
+                    add(
+                        _from_commit(
+                            commit,
+                            project_path=path,
+                            project_id=project_id,
+                        )
                     )
-                )
 
     if include_comments:
-        # Comments on MRs the user authored (plus their own notes).
         for idx, mr in enumerate(authored_mrs, start=1):
             project_id = mr.get("project_id")
             iid = mr.get("iid")
@@ -519,6 +624,9 @@ def collect_activity(
     )
     summary = dict(Counter(a.type for a in activities))
     summary["total"] = len(activities)
+    source_summary = dict(
+        Counter(str((a.metadata or {}).get("source") or "unknown") for a in activities)
+    )
 
     return ExportManifest(
         version=1,
@@ -538,10 +646,14 @@ def collect_activity(
             "include_commits": include_commits,
             "include_comments": include_comments,
             "include_events": include_events,
+            "include_event_noise": include_event_noise,
             "include_merge_requests": include_merge_requests,
             "include_issues": include_issues,
             "max_projects": max_projects,
             "projects_scanned": [p.get("path_with_namespace") for p in projects],
+            "author_emails_used": sorted(email_keys),
+            "commits_rejected_not_author": skipped_commits,
+            "by_source": source_summary,
         },
         summary=summary,
         activities=activities,

@@ -1,8 +1,10 @@
 from gitlab_activity_exporter.export import (
+    _event_is_noise,
     _from_commit,
     _from_event,
     _from_merge_request,
     _from_note,
+    _is_authored_commit,
     _match_project,
 )
 
@@ -54,7 +56,7 @@ def test_from_commit() -> None:
     assert item.metadata["sha"] == "deadbeef"
 
 
-def test_from_event_push() -> None:
+def test_from_event_push_dedupes_by_commit_sha() -> None:
     items = _from_event(
         {
             "id": 1,
@@ -72,6 +74,19 @@ def test_from_event_push() -> None:
     assert len(items) == 1
     assert items[0].type == "commit"
     assert items[0].project_path == "g/r"
+    # Same id as a real commit with that SHA in project 5.
+    real = _from_commit(
+        {
+            "id": "abc",
+            "title": "Hello",
+            "authored_date": "2025-03-01T12:00:00Z",
+            "author_email": "ada@example.com",
+            "author_name": "Ada",
+        },
+        project_path="g/r",
+        project_id=5,
+    )
+    assert items[0].id == real.id
 
 
 def test_from_note_skips_system() -> None:
@@ -85,4 +100,28 @@ def test_from_note_skips_system() -> None:
             parent_title="MR",
         )
         is None
+    )
+
+
+def test_event_noise_and_authored_commit() -> None:
+    assert _event_is_noise({"action_name": "joined", "target_type": "Project"})
+    assert _event_is_noise({"action_name": "accepted", "target_type": "MergeRequest"})
+    assert not _event_is_noise(
+        {"action_name": "opened", "target_type": "MergeRequest", "target_title": "x"}
+    )
+
+    assert _is_authored_commit(
+        {"author_email": "ada@ex.com", "author_name": "Other"},
+        email_keys={"ada@ex.com"},
+        name_keys={"ada lovelace"},
+    )
+    assert not _is_authored_commit(
+        {"author_email": "bob@ex.com", "author_name": "Bob"},
+        email_keys={"ada@ex.com"},
+        name_keys={"ada lovelace"},
+    )
+    assert not _is_authored_commit(
+        {"author_email": "", "author_name": ""},
+        email_keys={"ada@ex.com"},
+        name_keys={"ada"},
     )

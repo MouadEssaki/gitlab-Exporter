@@ -65,6 +65,8 @@ uv run gae whoami
 
 ### 2. Export activity from all your repos
 
+By default this exports **only work you authored**: your commits (matched by email/name), merge requests you opened, issues you opened, and your comments on those. The noisy events feed (joined project, approved/merged others’ MRs, etc.) is **off** unless you pass `--events`.
+
 ```bash
 uv run gae export -o gitlab-activity.json
 ```
@@ -81,14 +83,20 @@ uv run gae export --include-projects "my-group,other/group/repo"
 # Skip heavy commit scanning
 uv run gae export --no-commits
 
+# Also include the broader events feed (optional)
+uv run gae export --events
+
 # Smoke test (few API pages)
 uv run gae export --max-pages 1 --max-projects 5
 ```
 
-### 3. Inspect the file
+### 3. Inspect / clean the file
 
 ```bash
 uv run gae inspect gitlab-activity.json
+
+# Clean an older noisy export without re-fetching:
+uv run gae filter gitlab-activity.json -o gitlab-activity.clean.json
 ```
 
 ### 4. Replay into a private GitHub repo
