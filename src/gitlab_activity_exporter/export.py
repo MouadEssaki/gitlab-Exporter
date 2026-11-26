@@ -434,6 +434,7 @@ def collect_activity(
     include_comments: bool = True,
     include_events: bool = False,
     include_event_noise: bool = False,
+    include_pushes: bool = True,
     include_merge_requests: bool = True,
     include_issues: bool = True,
     include_merge_commits: bool = False,
@@ -471,6 +472,8 @@ def collect_activity(
         source = (item.metadata or {}).get("source")
         order = {
             "commit": 40,
+            "mr_commit": 45,
+            "push": 35,
             "merge_request": 40,
             "issue": 40,
             "note": 30,
@@ -493,6 +496,58 @@ def collect_activity(
         if existing is None or _source_rank(item) > _source_rank(existing):
             by_id[item.id] = item
 
+    skipped_commits = 0
+    skipped_merge_commits = 0
+    rejected_author_samples: list[str] = []
+    seen_sha: set[str] = set()
+    pushes_resolved = 0
+
+    def consider_commit(
+        commit: dict[str, Any],
+        *,
+        project_path: str,
+        project_id: int,
+        source: str,
+        require_author: bool,
+        action: str | None = None,
+    ) -> None:
+        nonlocal skipped_commits, skipped_merge_commits
+        sha = str(commit.get("id") or commit.get("short_id") or "")
+        dedupe_key = f"{project_id}:{sha}"
+        if sha and dedupe_key in seen_sha:
+            # Still allow richer source to replace via add()/rank.
+            pass
+        if not include_merge_commits and _is_merge_commit(commit):
+            skipped_merge_commits += 1
+            if sha:
+                seen_sha.add(dedupe_key)
+            return
+        if require_author and not _is_authored_commit(
+            commit,
+            email_keys=email_keys,
+            name_keys=name_keys,
+        ):
+            skipped_commits += 1
+            if len(rejected_author_samples) < 8:
+                rejected_author_samples.append(
+                    f"{commit.get('author_email')!r} / "
+                    f"{commit.get('author_name')!r} · "
+                    f"{(commit.get('title') or '')[:60]}"
+                )
+            return
+        if sha:
+            seen_sha.add(dedupe_key)
+        item = _from_commit(
+            commit,
+            project_path=project_path,
+            project_id=project_id,
+        )
+        if action:
+            item.action = action
+        item.metadata["parent_ids"] = commit.get("parent_ids") or []
+        item.metadata["source"] = source
+        add(item)
+
     if include_events:
         log("Fetching user events…")
         for event in client.user_events(
@@ -509,7 +564,7 @@ def collect_activity(
                 add(item)
 
     authored_mrs: list[dict[str, Any]] = []
-    if include_merge_requests or include_comments:
+    if include_merge_requests or include_comments or include_commits:
         log("Fetching authored merge requests…")
         for mr in client.merge_requests_authored(
             user_id,
@@ -544,12 +599,8 @@ def collect_activity(
         if max_projects is not None and len(projects) >= max_projects:
             break
 
-    skipped_commits = 0
-    skipped_merge_commits = 0
-    rejected_author_samples: list[str] = []
     if include_commits:
-        # Search by email when possible — GitLab author= is a loose substring match,
-        # so we always re-check authorship strictly afterwards.
+        # 1) Default-branch / author search (misses feature-branch-only SHAs).
         author_filters: list[str | None] = []
         if email_keys:
             author_filters.extend(sorted(email_keys))
@@ -560,7 +611,6 @@ def collect_activity(
         else:
             author_filters.append(None)
 
-        seen_sha: set[str] = set()
         for idx, project in enumerate(projects, start=1):
             path = project["path_with_namespace"]
             project_id = int(project["id"])
@@ -573,37 +623,95 @@ def collect_activity(
                     until=before,
                     max_pages=max_pages,
                 ):
-                    sha = str(commit.get("id") or commit.get("short_id") or "")
-                    dedupe_key = f"{project_id}:{sha}"
-                    if sha and dedupe_key in seen_sha:
-                        continue
-                    if not include_merge_commits and _is_merge_commit(commit):
-                        skipped_merge_commits += 1
-                        if sha:
-                            seen_sha.add(dedupe_key)
-                        continue
-                    if not _is_authored_commit(
-                        commit,
-                        email_keys=email_keys,
-                        name_keys=name_keys,
-                    ):
-                        skipped_commits += 1
-                        if len(rejected_author_samples) < 8:
-                            rejected_author_samples.append(
-                                f"{commit.get('author_email')!r} / "
-                                f"{commit.get('author_name')!r} · "
-                                f"{(commit.get('title') or '')[:60]}"
-                            )
-                        continue
-                    if sha:
-                        seen_sha.add(dedupe_key)
-                    item = _from_commit(
+                    consider_commit(
                         commit,
                         project_path=path,
                         project_id=project_id,
+                        source="commit",
+                        require_author=True,
                     )
-                    item.metadata["parent_ids"] = commit.get("parent_ids") or []
-                    add(item)
+
+        # 2) Commits on MRs you authored (includes feature-branch commits).
+        for idx, mr in enumerate(authored_mrs, start=1):
+            project_id = mr.get("project_id")
+            iid = mr.get("iid")
+            if project_id is None or iid is None:
+                continue
+            path = _project_path(mr) or "unknown"
+            log(f"Fetching MR commits [{idx}/{len(authored_mrs)}]: {path}!{iid}")
+            for commit in client.merge_request_commits(
+                int(project_id),
+                int(iid),
+                max_pages=max_pages,
+            ):
+                consider_commit(
+                    commit,
+                    project_path=path,
+                    project_id=int(project_id),
+                    source="mr_commit",
+                    require_author=True,
+                )
+
+    # 3) Your push events → resolve real commit objects (profile "pushed to branch").
+    if include_pushes or include_commits:
+        log("Fetching push events for feature-branch commits…")
+        for event in client.user_events(
+            user_id,
+            after=after,
+            before=before,
+            max_pages=max_pages,
+        ):
+            action = (event.get("action_name") or "").lower()
+            if not action.startswith("pushed"):
+                continue
+            push = event.get("push_data") or {}
+            project = event.get("project") or {}
+            project_id = project.get("id") or event.get("project_id")
+            path = project.get("path_with_namespace")
+            if project_id is None or not path:
+                continue
+            if not _match_project(path, include=include_set, exclude=exclude_set):
+                continue
+
+            commit_to = push.get("commit_to")
+            commit_from = push.get("commit_from")
+            ref = push.get("ref") or ""
+            branch = ref.removeprefix("refs/heads/") if ref else None
+            commits: list[dict[str, Any]] = []
+
+            if commit_from and commit_to and commit_from != "0000000000000000000000000000000000000000":
+                commits = client.compare_commits(
+                    int(project_id),
+                    frm=str(commit_from),
+                    to=str(commit_to),
+                )
+            if not commits and commit_to:
+                tip = client.get_commit(int(project_id), str(commit_to))
+                if tip:
+                    commits = [tip]
+            if not commits and branch:
+                # New branch / compare failed — walk commits on that branch tip.
+                for commit in client.project_commits(
+                    int(project_id),
+                    ref_name=branch,
+                    since=after,
+                    until=before,
+                    max_pages=1,
+                ):
+                    commits.append(commit)
+                    break
+
+            for commit in commits:
+                # Trust push events on your feed: this is your contribution activity.
+                consider_commit(
+                    commit,
+                    project_path=path,
+                    project_id=int(project_id),
+                    source="push",
+                    require_author=False,
+                    action="pushed",
+                )
+                pushes_resolved += 1
 
     if include_comments:
         for idx, mr in enumerate(authored_mrs, start=1):
@@ -693,8 +801,10 @@ def collect_activity(
             "projects_scanned": [p.get("path_with_namespace") for p in projects],
             "author_emails_used": sorted(email_keys),
             "include_merge_commits": include_merge_commits,
+            "include_pushes": include_pushes,
             "commits_rejected_not_author": skipped_commits,
             "commits_rejected_merge": skipped_merge_commits,
+            "push_commits_resolved": pushes_resolved,
             "rejected_author_samples": rejected_author_samples,
             "by_source": source_summary,
         },

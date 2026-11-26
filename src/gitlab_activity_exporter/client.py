@@ -188,6 +188,7 @@ class GitLabClient:
         author: str | None = None,
         since: str | None = None,
         until: str | None = None,
+        ref_name: str | None = None,
         max_pages: int | None = None,
     ) -> Iterator[dict[str, Any]]:
         params: dict[str, Any] = {"with_stats": "false"}
@@ -197,11 +198,57 @@ class GitLabClient:
             params["since"] = since
         if until:
             params["until"] = until
+        if ref_name:
+            params["ref_name"] = ref_name
         path = f"/projects/{project_id}/repository/commits"
         try:
             yield from self.paginate(path, params, max_pages=max_pages)
         except GitLabAPIError as exc:
             # Empty repos / no repo access — skip quietly.
+            if exc.status_code in {403, 404}:
+                return
+            raise
+
+    def get_commit(self, project_id: int, sha: str) -> dict[str, Any] | None:
+        path = f"/projects/{project_id}/repository/commits/{sha}"
+        try:
+            data = self.get(path)
+        except GitLabAPIError as exc:
+            if exc.status_code in {403, 404}:
+                return None
+            raise
+        return data if isinstance(data, dict) else None
+
+    def compare_commits(
+        self,
+        project_id: int,
+        *,
+        frm: str,
+        to: str,
+    ) -> list[dict[str, Any]]:
+        path = f"/projects/{project_id}/repository/compare"
+        try:
+            data = self.get(path, params={"from": frm, "to": to, "straight": "true"})
+        except GitLabAPIError as exc:
+            if exc.status_code in {403, 404}:
+                return []
+            raise
+        if not isinstance(data, dict):
+            return []
+        commits = data.get("commits") or []
+        return commits if isinstance(commits, list) else []
+
+    def merge_request_commits(
+        self,
+        project_id: int,
+        mr_iid: int,
+        *,
+        max_pages: int | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        path = f"/projects/{project_id}/merge_requests/{mr_iid}/commits"
+        try:
+            yield from self.paginate(path, max_pages=max_pages)
+        except GitLabAPIError as exc:
             if exc.status_code in {403, 404}:
                 return
             raise

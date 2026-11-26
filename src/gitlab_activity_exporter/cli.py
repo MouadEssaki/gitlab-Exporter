@@ -238,6 +238,11 @@ def export_cmd(
         "--include-merge-commits",
         help="Keep GitLab 'Merge branch … into …' commits (excluded by default).",
     ),
+    no_pushes: bool = typer.Option(
+        False,
+        "--no-pushes",
+        help="Skip resolving commits from your 'pushed to branch' events.",
+    ),
     author_email: Optional[list[str]] = typer.Option(
         None,
         "--author-email",
@@ -276,6 +281,7 @@ def export_cmd(
                 include_merge_requests=not no_mrs,
                 include_issues=not no_issues,
                 include_merge_commits=include_merge_commits,
+                include_pushes=not no_pushes,
                 extra_emails=author_email,
                 max_projects=max_projects,
                 max_pages=max_pages,
@@ -298,10 +304,12 @@ def export_cmd(
 
     rejected_merges = (manifest.filters or {}).get("commits_rejected_merge")
     rejected_author = (manifest.filters or {}).get("commits_rejected_not_author")
-    if rejected_merges or rejected_author:
+    push_resolved = (manifest.filters or {}).get("push_commits_resolved")
+    if rejected_merges or rejected_author or push_resolved:
         console.print(
             f"[dim]Skipped {rejected_merges or 0} merge commits, "
-            f"{rejected_author or 0} commits not matching your author email/name.[/dim]"
+            f"{rejected_author or 0} non-matching authors; "
+            f"resolved {push_resolved or 0} commits from your pushes.[/dim]"
         )
     samples = (manifest.filters or {}).get("rejected_author_samples") or []
     if samples:
