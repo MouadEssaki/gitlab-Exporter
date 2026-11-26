@@ -1,0 +1,33 @@
+[project]
+name = "gitlab-activity-exporter"
+version = "0.1.0"
+description = "Export GitLab activity (MRs, commits, comments, issues) across repos into a file you can replay as Git commits."
+readme = "README.md"
+authors = [
+    { name = "Cursor Agent", email = "cursoragent@cursor.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.1",
+    "pydantic>=2.14.4",
+    "python-dateutil>=2.9.0",
+    "rich>=14.0.0",
+    "typer>=0.19.0",
+]
+
+[project.scripts]
+gitlab-activity-exporter = "gitlab_activity_exporter.cli:app"
+gae = "gitlab_activity_exporter.cli:app"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
