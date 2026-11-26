@@ -20,9 +20,12 @@ class GitLabClient:
         token: str,
         host: str = "https://gitlab.com",
         timeout: float = 60.0,
+        *,
+        verify: bool | str = True,
     ) -> None:
         self.host = host.rstrip("/")
         self.api = f"{self.host}/api/v4"
+        # verify=True (default), False (--insecure), or path to a corporate CA bundle.
         self._client = httpx.Client(
             base_url=self.api,
             headers={
@@ -31,6 +34,7 @@ class GitLabClient:
             },
             timeout=timeout,
             follow_redirects=True,
+            verify=verify,
         )
 
     def close(self) -> None:

@@ -38,6 +38,23 @@ export GITLAB_HOST=https://gitlab.example.com
 
 Or copy `.env.example` and load it yourself.
 
+### Corporate / self-signed TLS
+
+Company GitLab often uses an internal CA. If you see `CERTIFICATE_VERIFY_FAILED`:
+
+```powershell
+# quick workaround (OK on a trusted work laptop)
+uv run gae whoami --insecure
+uv run gae export -o gitlab-activity.json --insecure
+
+# or permanently for this shell:
+$env:GITLAB_SSL_NO_VERIFY = "1"
+
+# better: point at your company CA PEM
+uv run gae whoami --ca-cert C:\path\to\corp-ca.pem
+# $env:GITLAB_CA_CERT = "C:\path\to\corp-ca.pem"
+```
+
 ## Quick start
 
 ### 1. Verify the token

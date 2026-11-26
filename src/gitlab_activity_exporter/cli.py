@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
+import httpx
 import typer
 from rich.console import Console
 from rich.table import Table
@@ -45,6 +46,40 @@ def _split_csv(value: Optional[str]) -> list[str] | None:
     return parts or None
 
 
+def _resolve_ssl_verify(
+    *,
+    insecure: bool,
+    ca_cert: Optional[Path],
+) -> bool | str:
+    """Return httpx verify setting: True, False, or CA bundle path."""
+    env_insecure = os.environ.get("GITLAB_SSL_NO_VERIFY", "").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    env_ca = os.environ.get("GITLAB_CA_CERT") or os.environ.get("REQUESTS_CA_BUNDLE")
+    if insecure or env_insecure:
+        return False
+    if ca_cert is not None:
+        return str(ca_cert)
+    if env_ca:
+        return env_ca
+    return True
+
+
+def _handle_transport_error(exc: Exception) -> None:
+    message = str(exc)
+    console.print(f"[red]Connection failed:[/red] {message}")
+    if "CERTIFICATE_VERIFY_FAILED" in message or "certificate" in message.lower():
+        console.print(
+            "[yellow]Your GitLab uses a corporate/self-signed certificate.[/yellow]\n"
+            "Retry with [bold]--insecure[/bold], or pass your company CA via "
+            "[bold]--ca-cert path\\to\\corp-ca.pem[/bold] "
+            "(or set GITLAB_CA_CERT / GITLAB_SSL_NO_VERIFY=1)."
+        )
+    raise typer.Exit(code=1) from exc
+
+
 @app.callback()
 def main_callback() -> None:
     """GitLab activity exporter."""
@@ -71,15 +106,31 @@ def whoami(
         help="GitLab host URL (self-managed OK).",
         envvar="GITLAB_HOST",
     ),
+    insecure: bool = typer.Option(
+        False,
+        "--insecure",
+        help="Skip TLS certificate verification (corporate/self-signed GitLab).",
+    ),
+    ca_cert: Optional[Path] = typer.Option(
+        None,
+        "--ca-cert",
+        help="Path to a corporate CA / PEM bundle for TLS verification.",
+        exists=True,
+        dir_okay=False,
+        readable=True,
+    ),
 ) -> None:
     """Verify the token and print the authenticated user."""
     tok = _token_from_env_or_option(token)
+    verify = _resolve_ssl_verify(insecure=insecure, ca_cert=ca_cert)
     try:
-        with GitLabClient(tok, host=host) as client:
+        with GitLabClient(tok, host=host, verify=verify) as client:
             user = client.current_user()
     except GitLabAPIError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from exc
+    except httpx.HTTPError as exc:
+        _handle_transport_error(exc)
 
     table = Table(title="Authenticated GitLab user")
     table.add_column("Field")
@@ -109,6 +160,19 @@ def export_cmd(
         "--host",
         help="GitLab host URL (self-managed OK).",
         envvar="GITLAB_HOST",
+    ),
+    insecure: bool = typer.Option(
+        False,
+        "--insecure",
+        help="Skip TLS certificate verification (corporate/self-signed GitLab).",
+    ),
+    ca_cert: Optional[Path] = typer.Option(
+        None,
+        "--ca-cert",
+        help="Path to a corporate CA / PEM bundle for TLS verification.",
+        exists=True,
+        dir_okay=False,
+        readable=True,
     ),
     after: Optional[str] = typer.Option(
         None,
@@ -168,9 +232,10 @@ def export_cmd(
 ) -> None:
     """Pull activity from all accessible GitLab projects into one JSON file."""
     tok = _token_from_env_or_option(token)
+    verify = _resolve_ssl_verify(insecure=insecure, ca_cert=ca_cert)
 
     try:
-        with GitLabClient(tok, host=host) as client:
+        with GitLabClient(tok, host=host, verify=verify) as client:
             manifest = collect_activity(
                 client,
                 after=after,
@@ -189,6 +254,8 @@ def export_cmd(
     except GitLabAPIError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from exc
+    except httpx.HTTPError as exc:
+        _handle_transport_error(exc)
 
     write_export(manifest, output)
 
